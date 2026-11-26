@@ -355,6 +355,70 @@ class JTest
 	}
 
 	@Test
+	void parsedNumbersKeepTheirExactValue()
+	{
+		J j = J.fromString("{\"a\":0.1,\"b\":12.50,\"c\":12345678901234567890.123456789,\"d\":1e3,\"e\":-7}");
+		assertEquals(new BigDecimal("0.1"), j.getBigDecimal("a"));
+		assertEquals(new BigDecimal("12.50"), j.getBigDecimal("b"));
+		assertEquals(new BigDecimal("12345678901234567890.123456789"), j.getBigDecimal("c"));
+		assertEquals(1000, j.getInt("d"));
+		assertEquals(-7, j.getInt("e"));
+		assertEquals("{\"a\":0.1,\"b\":12.50,\"c\":12345678901234567890.123456789,\"d\":1E+3,\"e\":-7}", j.toString());
+	}
+
+	@Test
+	void anInvalidNumberFails()
+	{
+		assertThrows(RuntimeException.class, () -> J.fromString("[1d]"));
+		assertThrows(RuntimeException.class, () -> J.fromString("[NaN]"));
+		assertThrows(RuntimeException.class, () -> J.fromString("[Infinity]"));
+	}
+
+	@Test
+	void isArrayTellsAOneElementArrayFromASingleValue()
+	{
+		J j = J.fromString("{\"one\":\"x\",\"list\":[\"x\"],\"obj\":{\"k\":1},\"objs\":[{\"k\":1}],\"empty\":[],\"two\":[1,2]}");
+		assertFalse(j.isArray());
+		assertFalse(j.get("one").isArray());
+		assertTrue(j.get("list").isArray());
+		assertFalse(j.get("obj").isArray());
+		assertTrue(j.get("obj").getJ(0).isMap());
+		assertTrue(j.get("objs").isArray());
+		assertTrue(j.get("empty").isArray());
+		assertTrue(j.get("two").isArray());
+
+		assertFalse(J.fromString("\"x\"").isArray());
+		assertTrue(J.fromString("[\"x\"]").isArray());
+		assertTrue(J.A("x").isArray());
+		assertTrue(J.A().isArray());
+		assertFalse(J.M().isArray());
+		assertTrue(J.M("list", J.A("x")).get("list").isArray());
+		assertFalse(J.M("one", "x").get("one").isArray());
+	}
+
+	@Test
+	void parsedMembersKeepTheirOrder()
+	{
+		String text = "{\"z\":1,\"a\":2,\"m\":{\"y\":3,\"b\":4},\"c\":5}";
+		J j = J.fromString(text);
+		assertArrayEquals(new String[] {"z", "a", "m", "c"}, j.keys());
+		assertArrayEquals(new String[] {"y", "b"}, j.get("m").keys());
+		assertEquals(text, j.toString());
+	}
+
+	@Test
+	void builtMembersKeepTheirOrder()
+	{
+		J j = J.M("z", 1, "a", 2);
+		j.put("m", "x");
+		j.put("b", J.M("y", 3, "c", 4));
+		assertEquals("{\"z\":1,\"a\":2,\"m\":\"x\",\"b\":{\"y\":3,\"c\":4}}", j.toString());
+
+		j.put("z", 9);
+		assertEquals("{\"z\":9,\"a\":2,\"m\":\"x\",\"b\":{\"y\":3,\"c\":4}}", j.toString());
+	}
+
+	@Test
 	void integerLongGetterDoesNotCastToLong()
 	{
 		J j = J.A(Integer.valueOf(9));

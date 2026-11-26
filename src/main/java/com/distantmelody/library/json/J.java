@@ -8,8 +8,8 @@ import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.HashMap;
 import java.util.Map;
 
 public class J
@@ -33,7 +33,7 @@ public class J
 		if (map)
 		{
 			type = MAP;
-			mapValues = new HashMap<String,J>();
+			mapValues = new LinkedHashMap<String,J>();
 			for (int i = 0; i < d.length;i+=2)
 			{
 				Object v = d[i+1];
@@ -159,7 +159,7 @@ public class J
 			{
 				try
 				{
-					ret.add(new BigDecimal(Double.parseDouble(e)));
+					ret.add(new BigDecimal(e));
 				}
 				catch (Exception e2)
 				{
@@ -174,7 +174,7 @@ public class J
 
 	private Map<String, J> getMap(String s) 
 	{
-		HashMap<String,J> ret = new HashMap<String,J>();
+		Map<String,J> ret = new LinkedHashMap<String,J>();
 		ArrayList<String> elements = getElements(s);
 		for (String e:elements)
 		{
@@ -389,6 +389,12 @@ public class J
 	public boolean isMap()
 	{
 		return type == MAP;
+	}
+
+	/** True when this is a JSON array, as opposed to an object or a single value. A single value and a one element array otherwise read the same. */
+	public boolean isArray()
+	{
+		return type == ARRAY && (arrayHint || arrayValues.size() != 1);
 	}
 	
 	

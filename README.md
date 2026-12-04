@@ -18,4 +18,4 @@ Apache License 2.0. See [LICENSE](LICENSE).
 
 Publishing to Maven Central uses `mvn -Prelease deploy`. It needs a Central Portal token in `settings.xml` under server id `central`, and working GPG signing.
 
-Object members keep their order, both when parsed and when built. Numbers are parsed exactly into `BigDecimal`, so `0.1` stays `0.1` and `12.50` keeps its scale. `isArray()` tells a one element array from a single value.
+Object members keep their order, both when parsed and when built. Numbers are parsed exactly into `BigDecimal`, so `0.1` stays `0.1` and `12.50` keeps its scale. `isArray()` tells a one element array from a single value. Empty or blank text is not JSON: parsing it throws.

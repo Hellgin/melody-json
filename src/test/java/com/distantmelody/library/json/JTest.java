@@ -320,6 +320,14 @@ class JTest
 	}
 
 	@Test
+	void emptyOrBlankTextFails()
+	{
+		assertThrows(RuntimeException.class, () -> J.fromString(""));
+		assertThrows(RuntimeException.class, () -> J.fromString(" \r\n\t"));
+		assertThrows(RuntimeException.class, () -> J.fromBytes(new byte[0]));
+	}
+
+	@Test
 	void numericGettersAcceptTheSameTypesOnAValue()
 	{
 		assertNumber(J.A(Integer.valueOf(7)), 7);

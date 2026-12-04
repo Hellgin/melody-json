@@ -109,6 +109,10 @@ public class J
 			}
 			kept.append(c);
 		}
+		if (kept.length() == 0)
+		{
+			throw new RuntimeException("failed to parse an empty string");
+		}
 		return new J().fromStringInternal(kept.toString());
 	}
 	

@@ -10,12 +10,23 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 public class J
 {
-	int ARRAY = 0;
-	int MAP = 1;
+	static final int ARRAY = 0;
+	static final int MAP = 1;
+
+	/**
+	 * How deeply objects and arrays may nest in parsed text. Deeper text fails to parse instead of overflowing the stack:
+	 * parsing and writing the deepest text fits in half of a thread's default stack.
+	 */
+	public static final int MAX_DEPTH = 500;
+	/** The most characters a number in parsed text may have. */
+	public static final int MAX_NUMBER_LENGTH = 1000;
+	/** The largest scale, either sign, of a number in parsed text: 1e999999999 is short, but getInt() on it would not finish. */
+	public static final int MAX_NUMBER_SCALE = 1000;
 	
 	int type;
 	
@@ -90,109 +101,397 @@ public class J
 	private static J A_INTERNAL(Object... d){return new J(false,d);}
 	public static J M(Object... d){return new J(true,d);}
 	
+	/**
+	 * Parses JSON text. It takes time in proportion to the length of the text, and fails with a RuntimeException on text
+	 * that is not JSON or goes past MAX_DEPTH, MAX_NUMBER_LENGTH or MAX_NUMBER_SCALE. Besides JSON it reads what earlier
+	 * versions did: values separated by commas without brackets around them at the top, a comma before a closing bracket,
+	 * true, false and null in any case, a number with a leading + or . (as BigDecimal reads it), and raw control
+	 * characters in a string.
+	 */
 	public static J fromString(String s)
 	{
-		StringBuilder kept = new StringBuilder(s.length());
-		boolean inString = false;
-		for (int i = 0; i < s.length();i++)
-		{
-			char c = s.charAt(i);
-			if (c == '"' && !escaped(s, i))
-			{
-				inString = !inString;
-				kept.append(c);
-				continue;
-			}
-			if (!inString && (c == ' ' || c == '\n' || c == '\r' || c == '\t'))
-			{
-				continue;
-			}
-			kept.append(c);
-		}
-		if (kept.length() == 0)
-		{
-			throw new RuntimeException("failed to parse an empty string");
-		}
-		return new J().fromStringInternal(kept.toString());
+		return new Parser(s).document();
 	}
-	
-	private J fromStringInternal(String s)
+
+	private static J parsedArray(ArrayList<Object> values, boolean hint)
 	{
-		if (s.startsWith("{"))
-		{
-			type = MAP;
-			s = s.substring(1,s.length()-1);
-			mapValues = getMap(s);
-		}
-		else
-		{
-			type = ARRAY;
-			if (s.startsWith("["))
-			{
-				s = s.substring(1,s.length()-1);
-				arrayHint = true;
-			}
-			arrayValues = getArray(s);
-		}
-		return this;
+		J j = new J();
+		j.type = ARRAY;
+		j.arrayValues = values;
+		j.arrayHint = hint;
+		return j;
 	}
-	
-	private ArrayList<Object> getArray(String s) {
-		ArrayList<Object> ret = new ArrayList<Object>();
-		ArrayList<String> elements = getElements(s);
-		for (String e:elements)
+
+	private static J parsedMap(Map<String,J> members)
+	{
+		J j = new J();
+		j.type = MAP;
+		j.mapValues = members;
+		return j;
+	}
+
+	private static final class Parser
+	{
+		private final String text;
+		private int pos;
+		private int depth;
+
+		Parser(String text)
 		{
-			//System.out.println("e:"+e);
-			if (e.startsWith("{") || e.startsWith("["))//second part might not be needed. dont think it would be legal json
+			this.text = text;
+		}
+
+		J document()
+		{
+			skipWhitespace();
+			if (atEnd())
 			{
-				ret.add(new J().fromStringInternal(e));
+				throw fail("the text is empty");
 			}
-			else if (e.startsWith("\""))
+			J ret;
+			char c = text.charAt(pos);
+			if (c == '{')
 			{
-				ret.add(unescape(e.substring(1,e.length()-1)));
+				ret = object();
 			}
-			else if (e.toLowerCase().equals("true") || e.toLowerCase().equals("false"))
+			else if (c == '[')
 			{
-				ret.add(Boolean.parseBoolean(e));
-			}
-			else if (e.toLowerCase().equals("null"))
-			{
-				ret.add(null);
+				ret = array();
 			}
 			else
 			{
-				try
+				ArrayList<Object> values = new ArrayList<Object>();
+				do
 				{
-					ret.add(new BigDecimal(e));
+					values.add(element());
+					skipWhitespace();
 				}
-				catch (Exception e2)
-				{
-					System.out.println("failed to parse " + e);
-					//ret.add(new BigDecimal(0));
-					throw new RuntimeException("failed to parse " + e);
-				}
+				while (!atEnd() && comma() && !atEnd());
+				ret = parsedArray(values, false);
 			}
-		}
-		return ret;
-	}
-
-	private Map<String, J> getMap(String s) 
-	{
-		Map<String,J> ret = new LinkedHashMap<String,J>();
-		ArrayList<String> elements = getElements(s);
-		for (String e:elements)
-		{
-			int colon = keyColon(e);
-			J newj = new J().fromStringInternal(e.substring(colon+1,e.length()));
-			if (newj.isMap())
+			skipWhitespace();
+			if (!atEnd())
 			{
-				newj = J.A_INTERNAL(newj);
+				throw fail("unexpected text after the value");
 			}
-			ret.put(unescape(e.substring(1, colon-1)), newj);
+			return ret;
 		}
-		return ret;
+
+		/** An element of an array: an object is the J of the object itself. */
+		private Object element()
+		{
+			if (atEnd())
+			{
+				throw fail("a value is missing");
+			}
+			char c = text.charAt(pos);
+			if (c == '{')
+			{
+				return object();
+			}
+			if (c == '[')
+			{
+				return array();
+			}
+			if (c == '"')
+			{
+				return string();
+			}
+			return literal();
+		}
+
+		/** A member's value: always an array, so an object is wrapped in one, as J.put does. */
+		private J memberValue()
+		{
+			if (!atEnd() && text.charAt(pos) == '[')
+			{
+				return array();
+			}
+			ArrayList<Object> value = new ArrayList<Object>(1);
+			value.add(element());
+			return parsedArray(value, false);
+		}
+
+		private J array()
+		{
+			enter();
+			ArrayList<Object> values = new ArrayList<Object>();
+			skipWhitespace();
+			while (!closes(']'))
+			{
+				values.add(element());
+				skipWhitespace();
+				if (closes(']'))
+				{
+					break;
+				}
+				expect(',');
+				skipWhitespace();
+			}
+			depth--;
+			return parsedArray(values, true);
+		}
+
+		private J object()
+		{
+			enter();
+			Map<String,J> members = new LinkedHashMap<String,J>();
+			skipWhitespace();
+			while (!closes('}'))
+			{
+				if (atEnd() || text.charAt(pos) != '"')
+				{
+					throw fail("a member name in quotes is missing");
+				}
+				String key = string();
+				skipWhitespace();
+				expect(':');
+				skipWhitespace();
+				members.put(key, memberValue());
+				skipWhitespace();
+				if (closes('}'))
+				{
+					break;
+				}
+				expect(',');
+				skipWhitespace();
+			}
+			depth--;
+			return parsedMap(members);
+		}
+
+		/** Steps over the opening bracket at pos. */
+		private void enter()
+		{
+			if (++depth > MAX_DEPTH)
+			{
+				throw fail("objects and arrays nest deeper than " + MAX_DEPTH);
+			}
+			pos++;
+		}
+
+		/** Steps over the closing bracket when it is next; fails when the text ends first. */
+		private boolean closes(char bracket)
+		{
+			if (atEnd())
+			{
+				throw fail("'" + bracket + "' is missing");
+			}
+			if (text.charAt(pos) == bracket)
+			{
+				pos++;
+				return true;
+			}
+			return false;
+		}
+
+		/** Steps over the comma between top level values, and the whitespace after it. */
+		private boolean comma()
+		{
+			expect(',');
+			skipWhitespace();
+			return true;
+		}
+
+		private void expect(char c)
+		{
+			if (atEnd() || text.charAt(pos) != c)
+			{
+				throw fail("'" + c + "' expected");
+			}
+			pos++;
+		}
+
+		private String string()
+		{
+			int start = ++pos;
+			StringBuilder out = null;
+			while (true)
+			{
+				if (atEnd())
+				{
+					throw fail("a string is not closed");
+				}
+				char c = text.charAt(pos);
+				if (c == '"')
+				{
+					String ret = out == null ? text.substring(start, pos) : out.append(text, start, pos).toString();
+					pos++;
+					return ret;
+				}
+				if (c != '\\')
+				{
+					pos++;
+					continue;
+				}
+				if (out == null)
+				{
+					out = new StringBuilder();
+				}
+				out.append(text, start, pos);
+				pos++;
+				if (atEnd())
+				{
+					throw fail("a string is not closed");
+				}
+				char n = text.charAt(pos++);
+				switch (n)
+				{
+					case '"':
+					case '\\':
+					case '/':
+						out.append(n);
+						break;
+					case 'b':
+						out.append('\b');
+						break;
+					case 'f':
+						out.append('\f');
+						break;
+					case 'n':
+						out.append('\n');
+						break;
+					case 'r':
+						out.append('\r');
+						break;
+					case 't':
+						out.append('\t');
+						break;
+					case 'u':
+						out.append(unicodeEscape());
+						break;
+					default:
+						pos--;
+						throw fail("'\\" + n + "' is not an escape");
+				}
+				start = pos;
+			}
+		}
+
+		/** The character of the 4 hex digits after a backslash and u. */
+		private char unicodeEscape()
+		{
+			if (pos + 4 > text.length())
+			{
+				throw fail("a \\u escape needs 4 hex digits");
+			}
+			int code = 0;
+			for (int i = 0; i < 4; i++)
+			{
+				char c = text.charAt(pos + i);
+				int digit;
+				if (c >= '0' && c <= '9')
+				{
+					digit = c - '0';
+				}
+				else if (c >= 'a' && c <= 'f')
+				{
+					digit = c - 'a' + 10;
+				}
+				else if (c >= 'A' && c <= 'F')
+				{
+					digit = c - 'A' + 10;
+				}
+				else
+				{
+					throw fail("a \\u escape needs 4 hex digits");
+				}
+				code = code * 16 + digit;
+			}
+			pos += 4;
+			return (char) code;
+		}
+
+		/** true, false, null or a number. */
+		private Object literal()
+		{
+			int start = pos;
+			while (!atEnd() && !endsLiteral(text.charAt(pos)))
+			{
+				pos++;
+			}
+			String token = text.substring(start, pos);
+			if (token.isEmpty())
+			{
+				throw fail("a value is missing");
+			}
+			String word = token.toLowerCase(Locale.ROOT);
+			if (word.equals("true") || word.equals("false"))
+			{
+				return Boolean.valueOf(word);
+			}
+			if (word.equals("null"))
+			{
+				return null;
+			}
+			if (token.length() > MAX_NUMBER_LENGTH)
+			{
+				throw fail("a number is longer than " + MAX_NUMBER_LENGTH + " characters", start);
+			}
+			for (int i = 0; i < token.length(); i++)
+			{
+				char c = token.charAt(i);
+				if ((c < '0' || c > '9') && c != '-' && c != '+' && c != '.' && c != 'e' && c != 'E')
+				{
+					throw fail("'" + token + "' is not a value", start);
+				}
+			}
+			BigDecimal number;
+			try
+			{
+				number = new BigDecimal(token);
+			}
+			catch (NumberFormatException e)
+			{
+				throw fail("'" + token + "' is not a number", start);
+			}
+			if (Math.abs((long) number.scale()) > MAX_NUMBER_SCALE)
+			{
+				throw fail("the exponent of a number is out of range", start);
+			}
+			return number;
+		}
+
+		private static boolean endsLiteral(char c)
+		{
+			return c == ',' || c == ']' || c == '}' || c == ':' || c == '"' || c == '{' || c == '[' || isWhitespace(c);
+		}
+
+		private static boolean isWhitespace(char c)
+		{
+			return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+		}
+
+		private void skipWhitespace()
+		{
+			while (!atEnd() && isWhitespace(text.charAt(pos)))
+			{
+				pos++;
+			}
+		}
+
+		private boolean atEnd()
+		{
+			return pos >= text.length();
+		}
+
+		private RuntimeException fail(String reason)
+		{
+			return fail(reason, pos);
+		}
+
+		private RuntimeException fail(String reason, int at)
+		{
+			return new RuntimeException("failed to parse JSON at character " + at + ": " + reason);
+		}
 	}
 	
+	/**
+	 * The top level parts of the inside of an object or array, split at its commas.
+	 *
+	 * @deprecated fromString no longer uses it, and it takes time in proportion to the square of the length of the text.
+	 */
+	@Deprecated
 	public static ArrayList<String> getElements(String r) 
 	{
 		ArrayList<String> ret = new ArrayList<String>();
@@ -237,55 +536,66 @@ public class J
 
 	public String toString()
 	{
-		String ret = "";
+		StringBuilder out = new StringBuilder();
+		appendTo(out);
+		return out.toString();
+	}
+
+	private void appendTo(StringBuilder out)
+	{
 		if (type == ARRAY)
 		{
-			for (int i = 0; i < arrayValues.size();i++)
+			int start = out.length();
+			boolean brackets = arrayValues.size() > 1 || arrayHint;
+			if (brackets)
 			{
+				out.append('[');
+			}
+			for (int i = 0; i < arrayValues.size(); i++)
+			{
+				if (i > 0)
+				{
+					out.append(',');
+				}
 				Object e = arrayValues.get(i);
-				String v = e+"";
 				if (e instanceof String)
 				{
-					v = "\""+escape((String)e)+"\"";
+					out.append('"').append(escape((String) e)).append('"');
 				}
-				if (i < arrayValues.size()-1)
+				else if (e instanceof J)
 				{
-					ret += v + ",";
+					((J) e).appendTo(out);
 				}
 				else
 				{
-					ret += v;
-				}	
+					out.append(e);
+				}
 			}
-			if (arrayValues.size() > 1 || arrayHint)
+			if (brackets)
 			{
-				ret = "["+ret+"]";
+				out.append(']');
 			}
-			if (ret.length()==0)
+			if (out.length() == start)
 			{
-				ret = "[]";
+				out.append("[]");
 			}
 		}
 		else//type == MAP
 		{
-			int i = 0;
-			for (String k: mapValues.keySet())
+			out.append('{');
+			boolean first = true;
+			for (Map.Entry<String,J> member : mapValues.entrySet())
 			{
-				Object e = mapValues.get(k);
-				String v = e.toString();
-				if (i < mapValues.size()-1)
+				if (!first)
 				{
-					ret += "\""+escape(k)+"\":"+v + ",";
+					out.append(',');
 				}
-				else
-				{
-					ret += "\""+escape(k)+"\":"+v;
-				}
-				i++;
+				first = false;
+				out.append('"').append(escape(member.getKey())).append("\":");
+				member.getValue().appendTo(out);
 			}
-			ret = "{"+ret+"}";
+			out.append('}');
 		}
-		return ret;
 	}
 	
 	public Object[] values()
@@ -593,7 +903,7 @@ public class J
 	public static J fromInputStream(InputStream is) throws IOException {
 		ByteArrayOutputStream buffer = new ByteArrayOutputStream();
 		int nRead;
-		byte[] data = new byte[32];
+		byte[] data = new byte[8192];
 
 		while ((nRead = is.read(data, 0, data.length)) != -1) {
 		  buffer.write(data, 0, nRead);
@@ -698,86 +1008,6 @@ public class J
 			slashes++;
 		}
 		return slashes % 2 == 1;
-	}
-
-	private static int keyColon(String element)
-	{
-		boolean inString = false;
-		for (int i = 0; i < element.length(); i++)
-		{
-			char c = element.charAt(i);
-			if (c == '"' && !escaped(element, i))
-			{
-				inString = !inString;
-				continue;
-			}
-			if (!inString && c == ':')
-			{
-				return i;
-			}
-		}
-		throw new RuntimeException("failed to parse " + element);
-	}
-
-	private static String unescape(String raw)
-	{
-		StringBuilder out = new StringBuilder(raw.length());
-		for (int i = 0; i < raw.length(); i++)
-		{
-			char c = raw.charAt(i);
-			if (c != '\\')
-			{
-				out.append(c);
-				continue;
-			}
-			if (i + 1 >= raw.length())
-			{
-				throw new RuntimeException("failed to parse " + raw);
-			}
-			char n = raw.charAt(++i);
-			switch (n)
-			{
-				case '"':
-				case '\\':
-				case '/':
-					out.append(n);
-					break;
-				case 'b':
-					out.append('\b');
-					break;
-				case 'f':
-					out.append('\f');
-					break;
-				case 'n':
-					out.append('\n');
-					break;
-				case 'r':
-					out.append('\r');
-					break;
-				case 't':
-					out.append('\t');
-					break;
-				case 'u':
-					if (i + 4 >= raw.length())
-					{
-						throw new RuntimeException("failed to parse " + raw);
-					}
-					String hex = raw.substring(i + 1, i + 5);
-					try
-					{
-						out.append((char) Integer.parseInt(hex, 16));
-					}
-					catch (NumberFormatException bad)
-					{
-						throw new RuntimeException("failed to parse " + raw);
-					}
-					i += 4;
-					break;
-				default:
-					throw new RuntimeException("failed to parse " + raw);
-			}
-		}
-		return out.toString();
 	}
 
 	private static String escape(String raw)

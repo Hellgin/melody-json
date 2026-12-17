@@ -5,12 +5,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 
 import org.junit.jupiter.api.Test;
 
@@ -383,6 +385,110 @@ class JTest
 	}
 
 	@Test
+	void nestingUpToTheLimitParses()
+	{
+		J arrays = J.fromString(repeat("[", J.MAX_DEPTH) + "1" + repeat("]", J.MAX_DEPTH));
+		assertEquals(repeat("[", J.MAX_DEPTH) + "1" + repeat("]", J.MAX_DEPTH), arrays.toString());
+
+		J objects = J.fromString(repeat("{\"a\":", J.MAX_DEPTH) + "1" + repeat("}", J.MAX_DEPTH));
+		assertEquals(repeat("{\"a\":", J.MAX_DEPTH) + "1" + repeat("}", J.MAX_DEPTH), objects.toString());
+	}
+
+	@Test
+	void nestingPastTheLimitFailsInsteadOfOverflowingTheStack()
+	{
+		assertThrows(RuntimeException.class, () -> J.fromString(repeat("[", J.MAX_DEPTH + 1) + repeat("]", J.MAX_DEPTH + 1)));
+		assertThrows(RuntimeException.class, () -> J.fromString(repeat("{\"a\":", J.MAX_DEPTH + 1) + "1" + repeat("}", J.MAX_DEPTH + 1)));
+		assertThrows(RuntimeException.class, () -> J.fromString(repeat("[", 1000000)));
+	}
+
+	@Test
+	void theDeepestTextFitsHalfTheDefaultThreadStack() throws Exception
+	{
+		Throwable[] failure = new Throwable[1];
+		Thread thread = new Thread(null, () -> {
+			try
+			{
+				J.fromString(repeat("[{\"a\":", J.MAX_DEPTH / 2) + "1" + repeat("}]", J.MAX_DEPTH / 2)).toString();
+			}
+			catch (Throwable t)
+			{
+				failure[0] = t;
+			}
+		}, "small-stack", 512 * 1024);
+		thread.start();
+		thread.join();
+		assertNull(failure[0]);
+	}
+
+	@Test
+	void bigTextParsesInLinearTime()
+	{
+		StringBuilder text = new StringBuilder("[");
+		for (int i = 0; i < 300000; i++)
+		{
+			text.append(i == 0 ? "" : ",").append("{\"id\":").append(i).append(",\"s\":\"a\\\\b\\\"c\"}");
+		}
+		text.append(']');
+		String big = text.toString();
+		J j = assertTimeoutPreemptively(Duration.ofSeconds(10), () -> J.fromString(big));
+		assertEquals(300000, j.getArraySize());
+		assertEquals(299999, j.getJ(299999).getInt("id"));
+		assertEquals("a\\b\"c", j.getJ(5).getString("s"));
+		assertEquals(big, assertTimeoutPreemptively(Duration.ofSeconds(10), () -> j.toString()));
+
+		String backslashes = "\"" + repeat("\\\\", 500000) + "\"";
+		assertEquals(500000, assertTimeoutPreemptively(Duration.ofSeconds(10), () -> J.fromString(backslashes)).getString().length());
+	}
+
+	@Test
+	void numbersOutsideTheLimitsFail()
+	{
+		assertEquals(J.MAX_NUMBER_LENGTH, J.fromString(repeat("9", J.MAX_NUMBER_LENGTH)).getBigDecimal().precision());
+		assertThrows(RuntimeException.class, () -> J.fromString(repeat("9", J.MAX_NUMBER_LENGTH + 1)));
+		assertThrows(RuntimeException.class, () -> J.fromString("[1e999999999]"));
+		assertThrows(RuntimeException.class, () -> J.fromString("[1e-999999999]"));
+		assertEquals(0, new BigDecimal("1e-400").compareTo(J.fromString("[1e-400]").getBigDecimal()));
+		assertEquals(0, new BigDecimal("1.7976931348623157E308").compareTo(J.fromString("1.7976931348623157E308").getBigDecimal()));
+	}
+
+	@Test
+	void textThatIsNotWholeJsonFails()
+	{
+		assertThrows(RuntimeException.class, () -> J.fromString("{\"a\":1}x"));
+		assertThrows(RuntimeException.class, () -> J.fromString("[1]]"));
+		assertThrows(RuntimeException.class, () -> J.fromString("[1 2]"));
+		assertThrows(RuntimeException.class, () -> J.fromString("[1,2"));
+		assertThrows(RuntimeException.class, () -> J.fromString("{\"a\":1"));
+		assertThrows(RuntimeException.class, () -> J.fromString("{\"a\"}"));
+		assertThrows(RuntimeException.class, () -> J.fromString("{\"a\":}"));
+		assertThrows(RuntimeException.class, () -> J.fromString("{a:1}"));
+		assertThrows(RuntimeException.class, () -> J.fromString("[,1]"));
+		assertThrows(RuntimeException.class, () -> J.fromString("[1,,2]"));
+		assertThrows(RuntimeException.class, () -> J.fromString("\"\\u00g1\""));
+		assertThrows(RuntimeException.class, () -> J.fromString("\"\\u+041\""));
+		assertThrows(RuntimeException.class, () -> J.fromString("[\u0663]"));
+	}
+
+	@Test
+	void whatEarlierVersionsReadStillReads()
+	{
+		J list = J.fromString("1, \"a\" ,true");
+		assertEquals(3, list.getArraySize());
+		assertTrue(list.isArray());
+		assertEquals("[1,\"a\",true]", list.toString());
+
+		assertEquals("[1,2]", J.fromString("[1,2,]").toString());
+		assertEquals("{\"a\":1}", J.fromString("{\"a\":1,}").toString());
+		assertEquals("1", J.fromString("1,").toString());
+		assertTrue(J.fromString("TRUE").getBoolean());
+		assertNull(J.fromString("[Null]").get());
+		assertEquals(0, new BigDecimal("0.5").compareTo(J.fromString("[.5]").getBigDecimal()));
+		assertEquals(0, new BigDecimal("1").compareTo(J.fromString("[+1]").getBigDecimal()));
+		assertEquals("a\tb", J.fromString("\"a\tb\"").getString());
+	}
+
+	@Test
 	void isArrayTellsAOneElementArrayFromASingleValue()
 	{
 		J j = J.fromString("{\"one\":\"x\",\"list\":[\"x\"],\"obj\":{\"k\":1},\"objs\":[{\"k\":1}],\"empty\":[],\"two\":[1,2]}");
@@ -502,6 +608,16 @@ class JTest
 		assertNull(j.getBigDecimal(0));
 		assertThrows(NullPointerException.class, () -> j.getInt(0));
 		assertThrows(NullPointerException.class, () -> j.getLong(0));
+	}
+
+	private static String repeat(String s, int times)
+	{
+		StringBuilder out = new StringBuilder(s.length() * times);
+		for (int i = 0; i < times; i++)
+		{
+			out.append(s);
+		}
+		return out.toString();
 	}
 
 	private static void assertNumber(J j, int expected)
